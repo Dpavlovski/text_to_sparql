@@ -7,8 +7,8 @@ from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from src.llm.llm_provider import LLMProvider
-from utils.outputs_analysis import SPARQLUtils
-from wikidata.api import get_wikidata_labels
+from src.utils.outputs_analysis import SPARQLUtils
+from src.wikidata.api import get_wikidata_labels
 
 INPUT_CSV = "../../results/benchmark/en_opus_4.7_full_analyzed.csv"
 OUTPUT_CSV = "../../results/benchmark/with_neighbors/processed/en_opus_4.7_full_analyzed_judged.csv"

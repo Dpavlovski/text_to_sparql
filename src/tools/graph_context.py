@@ -1,6 +1,8 @@
 import asyncio
 from typing import List
 
+from loguru import logger
+
 from src.wikidata.api import execute_sparql_query
 
 OUTGOING_QUERY = """
@@ -53,7 +55,7 @@ async def get_entity_neighbors(qid: str) -> List[str]:
                 results.append(f"  - {s} -> [{p}] -> (This)")
 
     except Exception as e:
-        print(f"Error fetching neighbors for {qid}: {e}")
+        logger.warning(f"Error fetching neighbors for {qid}: {e}")
 
     return results
 

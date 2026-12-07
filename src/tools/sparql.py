@@ -1,13 +1,12 @@
 from typing import Any, Dict
 
+from langchain_core.language_models import BaseChatModel
 from loguru import logger
 from pydantic import BaseModel, Field
 from rdflib.plugins.sparql import prepareQuery
 
-from src.agent.prompts import sparql_prompt_template, zero_shot_sparql_prompt_template
-from src.config.settings import settings
-from src.llm.llm_provider import LLMProvider
-from src.wikidata.api import execute_sparql_query
+from src.agent.prompts import sparql_prompt_template, zero_shot_sparql_prompt_template, previous_attempts_block
+from src.wikidata.api import execute_sparql, SparqlExecutionError
 from src.wikidata.prefixes import ensure_prefixes
 
 
@@ -25,65 +24,76 @@ def validate_sparql(query: str):
         return False, f"Syntax Error: {e}"
 
 
+def strip_code_fences(query: str) -> str:
+    q = query.strip()
+    if q.startswith("```"):
+        q = q.split("\n", 1)[1] if "\n" in q else ""
+        if q.rstrip().endswith("```"):
+            q = q.rstrip()[:-3]
+    return q.strip()
+
+
+def build_generation_prompt(question: str, candidates: str, examples: str, previous_attempts: str,
+                            use_retrieval: bool) -> str:
+    attempts_section = previous_attempts_block.format(attempts=previous_attempts) if previous_attempts else ""
+    if not use_retrieval:
+        return zero_shot_sparql_prompt_template.format(question=question, previous_attempts=attempts_section)
+    return sparql_prompt_template.format(
+        question=question,
+        candidates=candidates or "No candidates found.",
+        examples=examples or "No few-shot examples available.",
+        previous_attempts=attempts_section,
+    )
+
+
 async def get_sparql_query(
         question: str,
         examples: str,
         candidates: str,
+        llm: BaseChatModel,
+        use_retrieval: bool,
+        previous_attempts: str = "",
+        max_rows: int = 10_000,
 ) -> Dict[str, Any]:
-    # --- DYNAMIC PROMPT SELECTION ---
-    # If candidates and examples are empty, we are in Zero-Shot mode!
-    if not candidates and not examples:
-        logger.debug("Using ZERO-SHOT prompt template.")
-        sparql_prompt = zero_shot_sparql_prompt_template.format(
-            question=question
-        )
-    else:
-        logger.debug("Using RAG prompt template.")
-        sparql_prompt = sparql_prompt_template.format(
-            examples=examples,
-            question=question,
-            candidates=candidates,
-        )
+    """
+    Generates a query, checks its syntax and executes it.
 
-    llm = LLMProvider.get_model(settings.default_llm_model)
+    Returns {"sparql", "reasoning", "result", "error", "is_valid_syntax", "prompt_kind"}, where
+    `result` is the full SPARQL JSON (or None) and `error` explains any failure.
+    """
+    prompt = build_generation_prompt(question, candidates, examples, previous_attempts, use_retrieval)
+    prompt_kind = "rag" if use_retrieval else "zero_shot"
     structured_llm = llm.with_structured_output(SparqlGenerationResponse, method="json_mode", include_raw=True)
 
-    logger.debug(f"Generating SPARQL query for question: '{question}'")
-
     try:
-        response = await structured_llm.ainvoke(sparql_prompt)
-        generation: SparqlGenerationResponse = response['parsed']
-
+        response = await structured_llm.ainvoke(prompt)
+        generation: SparqlGenerationResponse | None = response['parsed']
         if not generation:
-            raise ValueError("LLM returned an empty parsed response.")
-
+            raise ValueError(f"LLM output could not be parsed: {response.get('parsing_error')}")
     except Exception as e:
-        logger.error(f"LLM SPARQL Generation Error: {e}")
-        return {"sparql": "", "results": None, "reasoning": "", "is_valid": False, "error": str(e)}
+        logger.error(f"LLM SPARQL generation error: {e}")
+        return {"sparql": "", "reasoning": "", "result": None, "is_valid_syntax": False,
+                "error": f"Generation failed: {e}", "prompt_kind": prompt_kind}
 
-    # Inject prefixes before sending to execution
-    final_query = ensure_prefixes(generation.sparql)
-
-    # Validation
+    final_query = ensure_prefixes(strip_code_fences(generation.sparql))
     is_valid, validation_msg = validate_sparql(final_query)
-    results = None
-    error_msg = None
+    result, error = None, None
 
     if is_valid:
-        logger.debug("SPARQL syntax is valid. Executing query...")
         try:
-            results = await execute_sparql_query(final_query)
-        except Exception as e:
-            logger.error(f"Execution failed for query: {final_query}\nError: {e}")
-            error_msg = str(e)
+            result = await execute_sparql(final_query, max_rows=max_rows)
+        except SparqlExecutionError as e:
+            error = str(e)
+            logger.warning(f"Execution failed: {error}")
     else:
+        error = validation_msg
         logger.warning(f"Generated SPARQL syntax is INVALID: {validation_msg}")
-        error_msg = validation_msg
 
     return {
-        "sparql": final_query,  # Return the query WITH prefixes
-        "results": results,
+        "sparql": final_query,
         "reasoning": generation.reasoning,
-        "is_valid": is_valid,
-        "error": error_msg
+        "result": result,
+        "is_valid_syntax": is_valid,
+        "error": error,
+        "prompt_kind": prompt_kind,
     }

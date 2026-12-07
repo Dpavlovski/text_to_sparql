@@ -104,12 +104,12 @@ async def process_question(user_input):
         "messages": [("user", user_input)],
         "attempts": 0,
         "original_question": user_input,
-        "log_data": []
     }
 
     # Container for streaming output
     status_container = st.status("Agent is thinking...", expanded=True)
     final_response = ""
+    last_tool_output = ""
 
     try:
         # We use .astream to get updates node by node
@@ -130,6 +130,7 @@ async def process_question(user_input):
                     messages = state_update.get("messages", [])
                     for msg in messages:
                         if isinstance(msg, ToolMessage):
+                            last_tool_output = msg.content
                             # Attempt to parse SPARQL from the tool output
                             sparql_match = re.search(r"(SELECT|ASK|DESCRIBE|CONSTRUCT).*?(?=\s*$)", msg.content,
                                                      re.DOTALL | re.IGNORECASE)
@@ -139,10 +140,8 @@ async def process_question(user_input):
                                 status_container.markdown(f"🛠️ **Generated SPARQL:**")
                                 status_container.code(sparql_query, language="sparql")
 
-                            if "returned no results" in msg.content:
-                                status_container.error("❌ Query returned no results. Retrying...")
-                            elif "Tool call failed" in msg.content:
-                                status_container.error(f"⚠️ Error: {msg.content}")
+                            if "did not produce an answer" in msg.content:
+                                status_container.error("❌ Query failed or returned no results. Retrying...")
                             else:
                                 status_container.success("✅ Tool executed successfully.")
 
@@ -156,7 +155,9 @@ async def process_question(user_input):
                         status_container.warning("⚖️ **Validation:** Results rejected. Looping back...")
 
         status_container.update(label="Processing Complete", state="complete", expanded=False)
-        return final_response, initial_state
+        # The run ends as soon as the validator accepts a result, so the planner may not write
+        # a closing message; show the accepted query and results instead.
+        return final_response or last_tool_output, initial_state
 
     finally:
         # Crucial Cleanup: Close async connections so they don't hang when Streamlit reruns

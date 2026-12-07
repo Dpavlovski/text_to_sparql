@@ -2,7 +2,7 @@ from typing import List
 
 from tqdm import tqdm
 
-from src.llm.llm_provider import llm_provider
+from src.llm.llm_provider import LLMProvider
 from src.tools.ner import get_ner_result, NERResponse
 
 NER_MODELS_TO_BENCHMARK = [
@@ -70,7 +70,7 @@ async def run_ner_benchmark():
         print(f"\n--- Testing Model for NER: {model_identifier} ---")
 
         try:
-            llm_provider.get_model(model_identifier)
+            llm = LLMProvider.get_model(model_identifier)
         except (ValueError, ImportError) as e:
             print(f"Could not initialize model '{model_identifier}': {e}. Skipping.")
             continue
@@ -78,7 +78,7 @@ async def run_ner_benchmark():
         for question in tqdm(questions_to_test, desc=f"Model {model_identifier}"):
             try:
                 # Directly invoke the extract_entities function with the specific model
-                ner_response: NERResponse = await get_ner_result(question)
+                ner_response: NERResponse = await get_ner_result(question, llm)
                 ner_response_str = str(ner_response)  # Convert the Pydantic object to a string for CSV
 
             except Exception as e:

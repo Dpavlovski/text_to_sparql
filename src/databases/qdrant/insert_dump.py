@@ -10,7 +10,7 @@ from loguru import logger
 from qdrant_client import models
 from tqdm import tqdm
 
-from databases.qdrant.embed_labels import EmbeddingModel
+from src.llm.embeddings import EmbeddingModel
 from src.config.settings import settings
 from src.databases.qdrant.qdrant import QdrantDatabase
 
@@ -48,7 +48,7 @@ async def async_process_file(file_pair: Tuple[Path, Path], lang: str = "en") -> 
                 texts = [item[0] for item in batch]
                 qids = [item[1] for item in batch]
 
-                embeddings = embedder.embed_batch(texts)
+                embeddings = embedder.embed_batch(texts, kind="passage")
 
                 points = [
                     models.PointStruct(

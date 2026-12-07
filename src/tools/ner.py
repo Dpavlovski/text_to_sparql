@@ -1,10 +1,9 @@
 from typing import List, Literal
 
+from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field
 
 from src.agent.prompts import ner_prompt
-from src.config.settings import settings
-from src.llm.llm_provider import LLMProvider
 
 
 class Keyword(BaseModel):
@@ -20,11 +19,7 @@ class NERResponse(BaseModel):
     lang: str = Field(description="The language code.")
 
 
-async def get_ner_result(question: str) -> NERResponse:
-    formatted_prompt = ner_prompt.format(question=question)
-
-    # Use settings instead of hardcoding
-    llm = LLMProvider.get_model(settings.default_llm_model)
+async def get_ner_result(question: str, llm: BaseChatModel) -> NERResponse:
+    """Extracts entity/property mentions with the given model (the run's model, not a global default)."""
     structured_llm = llm.with_structured_output(NERResponse)
-
-    return await structured_llm.ainvoke(formatted_prompt)
+    return await structured_llm.ainvoke(ner_prompt.format(question=question))

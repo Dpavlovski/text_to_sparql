@@ -83,21 +83,66 @@ This provides:
 
 ### Running Benchmarks
 
-To run the benchmark script directly:
+Each run is described by one config and writes one JSON trace per question to
+`results/runs/<run-name>/` (`config.json` records the settings, git commit and library versions).
+Runs resume where they stopped.
 
 ```bash
-poetry run python src/main.py
+# Full agent (entity linking + graph context + few-shot + validator, up to 5 attempts)
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en
+
+# Zero-shot baseline, a second seed, and single-component ablations
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --mode zero_shot
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --seed 1
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --no-validator
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --no-graph-context
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --no-few-shot
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --max-attempts 1
+
+# Smoke test on a few questions
+poetry run python -m src.run_benchmark --model gpt-4.1-mini --lang en --limit 5 --run-name smoke
 ```
 
-*Note: Ensure Qdrant is running and populated before running benchmarks.*
+All providers run at temperature 0 unless `--temperature` is given. Set `WIKIDATA_USER_AGENT`
+in `.env` to a User-Agent with your contact URL: Wikimedia's robot policy returns HTTP 403 otherwise.
 
-### Data Population
-
-To insert Wikidata labels into Qdrant:
+### Evaluation
 
 ```bash
-poetry run python src/databases/qdrant/insert_wikidata_labels.py
+# QALD macro/micro P/R/F1 with 95% bootstrap CIs, per answer type, outcomes and token cost.
+# Also writes gerbil.json (upload to GERBIL QA for official numbers) and per_question.csv.
+poetry run python -m src.evaluation.evaluate results/runs/en_gpt-4.1-mini_full_s0
+
+# Paired bootstrap significance test between two runs on the same questions
+poetry run python -m src.evaluation.evaluate results/runs/A --compare results/runs/B
+
+# Upper bound under Wikidata drift: gold queries on today's endpoint vs. the frozen gold answers
+poetry run python -m src.evaluation.gold_ceiling --lang en
+poetry run python -m src.evaluation.evaluate results/runs/gold_live_en
 ```
+
+### Few-shot index
+
+Few-shot examples come from LC-QuAD 2.0, embedded with multilingual-e5-small (mean pooling,
+`query:` prefix). The collection name carries the embedding version, so it must be rebuilt
+after the Phase 1 embedding fix:
+
+```bash
+poetry run python -m src.databases.qdrant.insert_few_shot --lang en
+poetry run python -m src.databases.qdrant.insert_few_shot --lang de   # from lcquad_collections/
+```
+
+### Tests
+
+```bash
+poetry run pytest
+```
+
+### Reproducing the ISWC 2026 submission
+
+The code that produced the submitted numbers is tagged `iswc-2026-submission`. Its GERBIL
+export had known bugs (ASK answers exported as `true`, list answers cut to one entity); see
+the git history after that tag.
 
 ## Project Structure
 
@@ -114,8 +159,9 @@ poetry run python src/databases/qdrant/insert_wikidata_labels.py
 
 ## Scripts
 
-- `src/main.py`: Main entry point for running benchmarks.
-- `src/databases/qdrant/insert_wikidata_labels.py`: Populates Qdrant with Wikidata labels.
+- `src/run_benchmark.py`: Runs a benchmark (one config, one trace per question).
+- `src/evaluation/`: Metrics, GERBIL export, gold upper bound.
+- `src/databases/qdrant/insert_few_shot.py`: Builds the few-shot index.
 - `src/wikidata/dump_processing/preprocess_dump.py`: Scripts for processing Wikidata JSON dumps.
 
 ## License

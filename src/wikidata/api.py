@@ -1,197 +1,208 @@
 import asyncio
-import sys
 import time
-from typing import Any, List, Dict
+from typing import Any, Dict, List
 
 import aiohttp
 import requests
+from loguru import logger
 
+from src.config.settings import DEFAULT_WIKIDATA_USER_AGENT, settings
 from src.http_client.session import get_session
+from src.wikidata.results import SparqlJson
 
-USER_AGENT = "MyWikidataBot/1.0 (my-project-url.com; author)"
-
-_last_request_time = 0.0
-_rate_lock = asyncio.Lock()
-MIN_DELAY = 1.0
+ID_CHUNK_SIZE = 50  # API limit for wbgetentities
 
 
-async def _rate_limit():
-    global _last_request_time
-    async with _rate_lock:
-        now = time.time()
-        elapsed = now - _last_request_time
-        if elapsed < MIN_DELAY:
-            await asyncio.sleep(MIN_DELAY - elapsed)
-            _last_request_time = time.time()
-        else:
-            _last_request_time = now
+class SparqlExecutionError(Exception):
+    """The endpoint rejected or failed the query. The message is safe to show to the LLM."""
 
 
-async def fetch_wikidata(params: dict) -> dict | None:
-    """
-    Asynchronously fetches data from the Wikidata API using aiohttp.
+class _RateLimiter:
+    """Minimum spacing between requests to one service (Wikimedia's etiquette for bots)."""
 
-    Args:
-        params: A dictionary of parameters for the API request.
+    def __init__(self, min_delay: float):
+        self.min_delay = min_delay
+        self._last = 0.0
+        self._lock = asyncio.Lock()
 
-    Returns:
-        A dictionary with the JSON response or None on error.
-    """
+    async def wait(self):
+        async with self._lock:
+            elapsed = time.monotonic() - self._last
+            if elapsed < self.min_delay:
+                await asyncio.sleep(self.min_delay - elapsed)
+            self._last = time.monotonic()
+
+
+_api_limiter = _RateLimiter(1.0)
+_sparql_limiter = _RateLimiter(1.0)
+
+
+_warned_default_ua = False
+
+
+def _headers(accept: str = "application/json") -> dict:
+    global _warned_default_ua
+    if settings.wikidata_user_agent == DEFAULT_WIKIDATA_USER_AGENT and not _warned_default_ua:
+        logger.warning("Using the placeholder Wikidata User-Agent; set WIKIDATA_USER_AGENT in .env to your contact.")
+        _warned_default_ua = True
+    return {"User-Agent": settings.wikidata_user_agent, "Accept": accept}
+
+
+async def fetch_wikidata(params: dict, retries: int = 3) -> dict | None:
+    """GET the Wikidata action API. Returns parsed JSON, or None after repeated failure."""
     session = await get_session()
-
-    url = "https://www.wikidata.org/w/api.php"
-    retries = 3
-    delay = 2
+    delay = 2.0
 
     for attempt in range(retries):
-        await _rate_limit()
+        await _api_limiter.wait()
         try:
             async with session.get(
-                    url,
+                    settings.wikidata_api_endpoint,
                     params=params,
-                    headers={"User-Agent": USER_AGENT},
-                    timeout=15
+                    headers=_headers(),
+                    timeout=aiohttp.ClientTimeout(total=20),
             ) as response:
-
-                if response.status == 429:
-                    retry_after = int(response.headers.get("Retry-After", delay))
-                    print(f"Rate limited. Retrying after {retry_after} seconds...")
-                    await asyncio.sleep(retry_after)
+                if response.status == 429 or response.status >= 500:
+                    wait = float(response.headers.get("Retry-After", delay))
+                    logger.warning(f"Wikidata API HTTP {response.status}; retrying in {wait:.0f}s")
+                    await asyncio.sleep(wait)
                     delay *= 2
                     continue
-
                 response.raise_for_status()
                 return await response.json()
-
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            print(f"HTTP error on attempt {attempt + 1}: {e}")
-            if attempt < retries - 1:
-                await asyncio.sleep(delay)
-                delay *= 2
-            else:
-                return None
-        except Exception as e:
-            print(f"Wikidata error: {e}")
-            return None
+            logger.warning(f"Wikidata API error (attempt {attempt + 1}/{retries}): {e}")
+            await asyncio.sleep(delay)
+            delay *= 2
+    logger.error(f"Wikidata API failed after {retries} attempts: {params.get('action')}")
     return None
 
 
-async def search_wikidata(keyword: str, type: str, lang: str) -> list:
-    """
-    Asynchronously searches Wikidata for entities.
-    """
+async def search_wikidata(keyword: str, type: str, lang: str, limit: int = 5) -> list:
+    """Searches Wikidata entities (items or properties) by label/alias via wbsearchentities."""
     params = {
         "action": "wbsearchentities",
         "search": keyword,
         "type": type,
         "language": lang,
+        "uselang": lang,
         "format": "json",
-        "limit": 5
+        "limit": limit,
     }
-    results = []
-    wikidata_result = await fetch_wikidata(params)
-    if wikidata_result and "search" in wikidata_result:
-        results.extend(wikidata_result["search"])
-    else:
-        print(f"No results or error for {keyword}")
-    return results
+    data = await fetch_wikidata(params)
+    if data and "search" in data:
+        return data["search"]
+    logger.debug(f"No Wikidata search results for '{keyword}' ({type}, {lang})")
+    return []
 
 
-async def execute_sparql_query(query: str, retries: int = 3, delay: int = 5) -> Any:
+async def execute_sparql(query: str, max_rows: int = 10_000, retries: int = 3) -> SparqlJson:
     """
-    Asynchronously executes a SPARQL query against the Wikidata endpoint using aiohttp.
+    Runs a query on the Wikidata endpoint and returns the full SPARQL JSON result.
+
+    Raises SparqlExecutionError with the endpoint's message on failure, so the caller can
+    feed the real error back to the generator. Rows beyond `max_rows` are dropped and the
+    result is marked with `"truncated": true`.
     """
     session = await get_session()
-
-    endpoint_url = "https://query.wikidata.org/sparql"
-
-    params = {
-        "query": query,
-        "format": "json"
-    }
+    delay = 5.0
+    last_error = "unknown error"
 
     for attempt in range(retries):
+        await _sparql_limiter.wait()
         try:
-            await _rate_limit()
-            async with session.get(
-                    endpoint_url,
-                    params=params,
-                    headers={'Accept': 'application/sparql-results+json', 'User-Agent': USER_AGENT},
-                    timeout=30
+            async with session.post(
+                    settings.wikidata_sparql_endpoint,
+                    data={"query": query},
+                    headers=_headers("application/sparql-results+json"),
+                    timeout=aiohttp.ClientTimeout(total=75),  # server-side limit is 60s
             ) as response:
+                if response.status == 403:
+                    raise SparqlExecutionError(_forbidden_message(await response.text()))
+                if response.status == 400:
+                    body = await response.text()
+                    raise SparqlExecutionError(f"Endpoint rejected the query (HTTP 400): {_first_error_line(body)}")
 
-                if response.status == 429 or response.status == 504:
-                    print(f"⚠️ Query timed out or rate limited (HTTP {response.status}). "
-                          f"Retrying in {delay} seconds...", file=sys.stderr)
-                    await asyncio.sleep(delay)
+                if response.status == 500:
+                    body = await response.text()
+                    if "TimeoutException" in body:
+                        raise SparqlExecutionError("Query timed out on the endpoint (60s limit); simplify it.")
+                    last_error = f"HTTP 500: {_first_error_line(body)}"
+                elif response.status in (429, 502, 503, 504):
+                    last_error = f"HTTP {response.status}"
+                    wait = float(response.headers.get("Retry-After", delay))
+                    logger.warning(f"SPARQL endpoint {last_error}; retrying in {wait:.0f}s")
+                    await asyncio.sleep(wait)
                     delay *= 2
                     continue
+                else:
+                    response.raise_for_status()
+                    data = await response.json(content_type=None)
+                    return _cap_rows(data, max_rows)
 
-                response.raise_for_status()
-                response_json = await response.json()
-
-                if "results" in response_json and "bindings" in response_json["results"]:
-                    bindings = response_json["results"]["bindings"]
-                    return bindings[:10] if bindings else []
-
-                elif "boolean" in response_json:
-                    return response_json["boolean"]
-
-                return []
-
+        except SparqlExecutionError:
+            raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            print(f"SPARQL query error on attempt {attempt + 1}: {e}", file=sys.stderr)
-            if attempt < retries - 1:
-                await asyncio.sleep(delay)
-                delay *= 2
-            else:
-                return None
-        except Exception as e:
-            print(f"Wikidata error in executing query: {e}")
-            return None
-    return None
+            last_error = f"{type(e).__name__}: {e}"
+            logger.warning(f"SPARQL request error (attempt {attempt + 1}/{retries}): {last_error}")
+
+        await asyncio.sleep(delay)
+        delay *= 2
+
+    raise SparqlExecutionError(f"Endpoint unavailable after {retries} attempts ({last_error}).")
 
 
-# print(asyncio.run(execute_sparql_query("SELECT (COUNT(?givenName) AS ?value) WHERE { wd:Q9682 wdt:P735 ?givenName }")))
-# val = "1"
-# if val:
-#    print(val)
-# print(asyncio.run(execute_sparql_query(
-#     'SELECT ?person ?personLabel WHERE { wd:Q761383 wdt:P138 ?person . SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } }')))
+def _cap_rows(data: SparqlJson, max_rows: int) -> SparqlJson:
+    if "boolean" in data:
+        return {"head": data.get("head", {}), "boolean": bool(data["boolean"])}
+    bindings = data.get("results", {}).get("bindings", [])
+    out: SparqlJson = {"head": data.get("head", {"vars": []}), "results": {"bindings": bindings[:max_rows]}}
+    if len(bindings) > max_rows:
+        out["truncated"] = True
+        logger.warning(f"Result truncated from {len(bindings)} to {max_rows} rows")
+    return out
 
-HEADERS = {
-    'User-Agent': 'RatioAnalysisScript/1.0 (mailto:user@example.com)'
-}
-API_ENDPOINT = "https://www.wikidata.org/w/api.php"
-ID_CHUNK_SIZE = 50  # API limit for wbgetentities
+
+def _forbidden_message(body: str) -> str:
+    return (f"HTTP 403 from Wikidata ({body.strip()[:120]}). Its robot policy requires a User-Agent with "
+            f"contact info: set WIKIDATA_USER_AGENT in .env (current: '{settings.wikidata_user_agent}').")
+
+
+def _first_error_line(body: str) -> str:
+    """WDQS returns a Java stack trace; the first meaningful line names the problem."""
+    for line in body.splitlines():
+        line = line.strip()
+        if line and not line.startswith("at "):
+            return line[:400]
+    return body[:400]
+
+
+async def execute_sparql_query(query: str) -> Any:
+    """
+    Legacy convenience wrapper: list of bindings for SELECT, bool for ASK, None on failure.
+    Used for auxiliary lookups (e.g. graph context), never for answers that get evaluated.
+    """
+    try:
+        data = await execute_sparql(query)
+    except SparqlExecutionError as e:
+        logger.warning(f"Auxiliary SPARQL query failed: {e}")
+        return None
+    if "boolean" in data:
+        return data["boolean"]
+    return data["results"]["bindings"]
 
 
 def get_wikidata_labels(entity_ids: List[str], language: str = 'en') -> Dict[str, str]:
     """
-    Fetches labels for a list of Wikidata entity IDs (e.g., 'Q42', 'P31').
-
-    This function automatically handles batching to respect the API's limit of 50 IDs
-    per request. It is resilient to network errors and safely handles cases
-    where an ID has no label for the specified language.
-
-    Args:
-        entity_ids: A list of Wikidata entity IDs as strings.
-        language: The language code for the labels to retrieve (e.g., 'en', 'de', 'es').
-                  Defaults to 'en' (English).
-
-    Returns:
-        A dictionary mapping each entity ID to its corresponding label. IDs that
-        could not be found or had no label in the specified language are omitted.
+    Fetches labels for Wikidata IDs (e.g. 'Q42', 'P31') in one language, 50 IDs per request.
+    IDs without a label in that language are omitted. Synchronous (used by offline scripts).
     """
     if not entity_ids:
         return {}
 
     results: Dict[str, str] = {}
-
-    # Split the list of IDs into chunks of 50
     for i in range(0, len(entity_ids), ID_CHUNK_SIZE):
         id_chunk = entity_ids[i:i + ID_CHUNK_SIZE]
-
         params = {
             'action': 'wbgetentities',
             'ids': '|'.join(id_chunk),
@@ -199,23 +210,23 @@ def get_wikidata_labels(entity_ids: List[str], language: str = 'en') -> Dict[str
             'languages': language,
             'format': 'json',
         }
-
         try:
-            response = requests.get(API_ENDPOINT, params=params, headers=HEADERS, timeout=15)
-            # Raise an exception for bad status codes (4xx or 5xx)
+            response = requests.get(settings.wikidata_api_endpoint, params=params, headers=_headers(), timeout=15)
             response.raise_for_status()
-            data = response.json()
-
-            # Safely parse the response
-            entities = data.get('entities', {})
-            for entity_id, entity_data in entities.items():
+            for entity_id, entity_data in response.json().get('entities', {}).items():
                 label_data = entity_data.get('labels', {}).get(language)
                 if label_data:
                     results[entity_id] = label_data['value']
-
         except requests.exceptions.RequestException as e:
-            print(f"--> API Error during request for IDs {id_chunk}: {e}")
-            # Continue to the next chunk without crashing
-            continue
-
+            logger.warning(f"Label lookup failed for {len(id_chunk)} IDs: {e}")
     return results
+
+
+async def get_labels(entity_ids: List[str], language: str) -> Dict[str, str]:
+    """Async labels in `language`, falling back to English for IDs that have none."""
+    ids = list(dict.fromkeys(entity_ids))
+    labels = await asyncio.to_thread(get_wikidata_labels, ids, language)
+    missing = [i for i in ids if i not in labels]
+    if missing and language != "en":
+        labels.update(await asyncio.to_thread(get_wikidata_labels, missing, "en"))
+    return labels

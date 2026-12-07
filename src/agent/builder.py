@@ -1,352 +1,246 @@
-import ast
-import json
-from typing import Dict, List, Any
+import time
+from typing import Any, Dict
 
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage, HumanMessage
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.constants import END, START
 from langgraph.graph.state import CompiledStateGraph, StateGraph
 from loguru import logger
 
-from src.agent.prompts import failure_no_results_message
+from src.agent.outcome import format_previous_attempts
+from src.agent.prompts import failure_message, planner_system_prompt, validation_rejected_message
 from src.agent.state import AgentState
+from src.config.run_config import RunConfig
+from src.config.settings import settings
 from src.databases.qdrant.qdrant import QdrantDatabase
-from src.databases.qdrant.search_embeddings import get_candidates, fetch_similar_qa_pairs
+from src.databases.qdrant.search_embeddings import fetch_similar_qa_pairs, get_candidates
 from src.tools.graph_context import enrich_candidates
 from src.tools.ner import get_ner_result
+from src.tools.sparql import get_sparql_query
 from src.tools.tools import generate_sparql, validate_results
-from src.utils.extract_previous_queries import extract_previous_queries
 from src.utils.extract_qids import extract_all_qids
 from src.utils.format_candidates_clean import format_candidates_clean
-from src.wikidata.api import get_wikidata_labels
+from src.wikidata.api import get_labels
+from src.wikidata.results import is_empty, summarize_for_llm
+
+# Node names (the Streamlit UI listens for these).
+RETRIEVER, LLM, TOOLS, VALIDATOR = "retriever", "llm", "tool_executor", "validator"
+
+VALIDATOR_MAX_ROWS = 20
 
 
 class SparqlAgentBuilder:
     """
-    Builds and compiles the Text-to-SPARQL LangGraph Agent.
-    Uses Dependency Injection for the LLM and Vector Database services.
+    Builds the Text-to-SPARQL LangGraph agent.
+
+        START -> [retriever] -> llm -> tool_executor -> validator -> END
+                                ^          |               |
+                                +--retry---+-----retry-----+
+
+    - retriever runs once per question (skipped when the config disables all retrieval);
+    - each `generate_sparql_query` call is one attempt, capped by `config.max_attempts`;
+    - a failed, empty or rejected attempt goes back to the planner, and the generator sees
+      every previous query with its outcome;
+    - the first answer accepted by the validator ends the run (without a validator: the first
+      non-empty answer).
     """
 
-    def __init__(self, llm_service: Any, qdrant_service: QdrantDatabase):
-        self.llm_service = llm_service
+    def __init__(self, llm_service: BaseChatModel, qdrant_service: QdrantDatabase | None,
+                 config: RunConfig | None = None):
+        self.config = config or RunConfig(model=settings.default_llm_model)
+        self.llm = llm_service
         self.qdrant_service = qdrant_service
+        self.tools = [generate_sparql]
+        self.llm_with_tools = self.llm.bind_tools(self.tools)
 
-        self.tools = self._initialize_tools()
-        self.tools_by_name = {tool.name: tool for tool in self.tools}
-        self.llm_with_tools = self.llm_service.bind_tools(self.tools)
-
-        logger.info("SparqlAgentBuilder initialized with LLM and Qdrant services.")
-
-    def _initialize_tools(self) -> List[Any]:
-        """Returns the list of tools available to the agent."""
-        return [generate_sparql, validate_results]
+    # ------------------------------------------------------------------ nodes
 
     async def retrieval_node(self, state: AgentState) -> Dict[str, Any]:
-        """Fetches NER keywords, Candidates from Qdrant, and Few-Shot Examples based on MODE."""
+        """Entity linking (NER -> Wikidata search -> rerank -> graph context) and few-shot retrieval."""
+        cfg = self.config
         question = state.original_question
-        attempts = state.attempts
-        force_refresh = (attempts >= 2)
-        mode = state.mode
+        update: Dict[str, Any] = {}
 
-        ner_keywords = state.ner_keywords
-        current_lang = state.language
-
-        # 1. Extract NER Keywords (We still run this to get the Language tag)
-        if not ner_keywords or force_refresh:
-            logger.debug(f"Extracting NER keywords for question: '{question}'")
+        if cfg.use_entity_linking:
+            keywords: list[dict] = []
             try:
-                ner_result = await get_ner_result(question)
-                ner_keywords = [k.model_dump() for k in ner_result.keywords]
-                current_lang = ner_result.lang
-            except Exception as e:
-                logger.exception("NER Extraction Failed")
+                ner = await get_ner_result(question, self.llm)
+                keywords = [k.model_dump() for k in ner.keywords]
+                update["detected_language"] = ner.lang
+            except Exception:
+                logger.exception("NER extraction failed; continuing without entity candidates")
 
-        # Set default empty contexts
-        candidates_str = "No graph context provided. Rely on your pre-trained knowledge."
-        examples = "No few-shot examples provided."
-
-        # 2 & 3. Retrieve Candidates and Subgraph (RAG Phase)
-        if mode in ["full"]:
-            logger.info("Mode allows Graph Context. Fetching from Wikidata API...")
             candidates_map = await get_candidates(
-                ner_keywords,
-                lang=current_lang
+                keywords,
+                lang=state.language,  # the benchmark language is known; don't depend on NER guessing it
+                threshold=cfg.entity_rerank_threshold,
+                per_mention=cfg.entity_candidates_per_mention,
             )
-            await enrich_candidates(candidates_map)
-            candidates_str = format_candidates_clean(candidates_map)
+            if cfg.use_graph_context:
+                await enrich_candidates(candidates_map)
+            update["ner_keywords"] = keywords
+            update["candidates"] = format_candidates_clean(candidates_map)
 
-        # 4. Fetch Few-Shot Examples (In-Context Learning Phase)
-        if mode in ["full"]:
-            logger.info("Mode allows Few-Shot. Fetching from LC-QuAD...")
-            examples = await fetch_similar_qa_pairs(
+        if cfg.use_few_shot:
+            update["examples"] = await fetch_similar_qa_pairs(
                 question,
-                current_lang,
-                qdrant_db=self.qdrant_service
+                collection_name=cfg.few_shot_collection(),
+                qdrant_db=self.qdrant_service,
+                top_k=cfg.few_shot_top_k,
+                score_threshold=cfg.few_shot_score_threshold,
             )
 
-        logger.info(f"Retrieval complete for mode: {mode.upper()}")
+        return update
 
-        return {
-            "ner_keywords": ner_keywords,
-            "language": current_lang,
-            "candidates": candidates_str,
-            "examples": examples
-        }
-
-    async def llm_node(self, state: AgentState) -> Dict[str, List[BaseMessage]]:
-        """Invokes the LLM to decide on the next action."""
-        content = """You are an expert at converting user questions into SPARQL queries. 
-        Your primary task is to use the provided tools to answer the user's question.
-        **IMPORTANT**: Do not translate the question; keep the original language."""
-
-        messages = [SystemMessage(content=content)] + state.messages
-
-        logger.debug(f"Invoking LLM node (Attempt {state.attempts})")
-
+    async def llm_node(self, state: AgentState) -> Dict[str, Any]:
+        """The planner decides whether (and how) to call the SPARQL tool."""
+        messages = [SystemMessage(content=planner_system_prompt)] + state.messages
         try:
             response = await self.llm_with_tools.ainvoke(messages)
-            return {"messages": [response]}
         except Exception as e:
-            logger.exception("LLM call failed in llm_node")
-            return {"messages": [AIMessage(content=f"LLM call failed: {e}")]}
+            logger.exception("Planner LLM call failed")
+            response = AIMessage(content=f"LLM call failed: {e}")
+        return {"messages": [response]}
 
     async def tool_node(self, state: AgentState) -> Dict[str, Any]:
-        """Performs the tool call and handles potential errors."""
-        original_question = state.original_question
-        current_lang = state.language
+        """Executes the planner's tool calls. Every tool call gets a ToolMessage reply."""
+        cfg = self.config
         last_message = state.messages[-1]
+        tool_calls = getattr(last_message, "tool_calls", None) or []
 
-        if not hasattr(last_message, "tool_calls") or not last_message.tool_calls:
-            logger.warning("Tool node called, but no tool_calls found in the last message.")
-            return {"attempts": state.attempts + 1}
+        attempt_index = state.attempts
+        new_records: list[dict] = []
+        replies: list[ToolMessage] = []
 
-        result_messages = []
-        log_entries = []
-        previous_queries = await extract_previous_queries(state)
-
-        for tool_call in last_message.tool_calls:
-            tool_name = tool_call["name"]
-            tool = self.tools_by_name.get(tool_name)
-
-            if not tool:
-                logger.error(f"LLM tried to call unknown tool: {tool_name}")
+        for tool_call in tool_calls:
+            if tool_call["name"] != generate_sparql.name:
+                replies.append(ToolMessage(
+                    content=f"Unknown tool '{tool_call['name']}'. Only '{generate_sparql.name}' is available.",
+                    tool_call_id=tool_call["id"]))
+                continue
+            if attempt_index >= cfg.max_attempts:
+                replies.append(ToolMessage(content="Attempt budget exhausted; no query was run.",
+                                           tool_call_id=tool_call["id"]))
                 continue
 
-            args = tool_call["args"]
-            args["original_question"] = original_question
-            args["language"] = current_lang
-            args["candidates"] = state.candidates
-            args["examples"] = state.examples
-            args["ner_keywords"] = state.ner_keywords
+            request = (tool_call.get("args") or {}).get("question") or state.original_question
+            previous = format_previous_attempts(state.attempt_records + new_records, state.validations)
 
-            logger.info(f"Executing tool '{tool_name}'")
-
-            try:
-                observation = await tool.ainvoke(args)
-
-                if isinstance(observation, dict) and 'log_data' in observation:
-                    log_entries.append(observation.get("log_data", {}))
-
-                # Handle Failed/Empty Queries explicitly
-                if isinstance(observation, dict) and 'results' in observation and not observation['results']:
-                    previous_queries.append(observation["sparql"])
-                    content = failure_no_results_message.format(
-                        user_task=original_question,
-                        failed_query=observation["sparql"],
-                        previous_queries="\n".join(previous_queries)
-                    )
-                    result_messages.append(ToolMessage(content=content, tool_call_id=tool_call["id"]))
-                    logger.warning("Tool returned no results. Triggering retry loop.")
-                else:
-                    result_messages.append(ToolMessage(content=str(observation), tool_call_id=tool_call["id"]))
-                    logger.debug("Tool executed successfully with results.")
-
-            except Exception as e:
-                logger.exception(f"Tool call '{tool_name}' failed")
-                failure_message = f"Tool call failed with {type(e).__name__}: {str(e)}. Please try again with a different query."
-                result_messages.append(ToolMessage(content=failure_message, tool_call_id=tool_call["id"]))
-
-        return {
-            "messages": result_messages,
-            "attempts": state.attempts + 1,
-            "log_data": log_entries,
-            "current_results": observation.get("results") if isinstance(observation, dict) else None
-        }
-
-    async def validation_node(self, state: AgentState) -> Dict[str, List[HumanMessage]]:
-        """Validates the SPARQL query results using LLM-as-a-judge."""
-        original_question = state.original_question
-
-        # Read safely from state, no parsing required!
-        data_to_validate = state.current_results or state.messages[-1].content
-
-        ids_to_lookup = list(extract_all_qids(data_to_validate))
-        last_message = state.messages[-1]
-        original_question = state.original_question
-        raw_content = last_message.content
-
-        logger.info("Running validation node on SPARQL results.")
-
-        try:
-            parsed_content = ast.literal_eval(raw_content)
-            data_to_validate = parsed_content["results"] if isinstance(parsed_content,
-                                                                       dict) and "results" in parsed_content else raw_content
-        except (ValueError, SyntaxError):
-            data_to_validate = raw_content
-
-        ids_to_lookup = list(extract_all_qids(data_to_validate))
-        enriched_context = ""
-
-        # Fetch label definitions so the LLM Judge understands the QIDs
-        if ids_to_lookup:
-            try:
-                labels_map = get_wikidata_labels(ids_to_lookup)
-                if labels_map:
-                    enriched_context = "\n\n**Entity Definitions (Context for Validator):**\n"
-                    for qid, info_data in labels_map.items():
-                        if not info_data: continue
-                        first_item = info_data[0] if isinstance(info_data, list) else info_data
-                        label = first_item.get('label', 'Unknown') if isinstance(first_item, dict) else str(first_item)
-                        enriched_context += f"- {qid}: '{label}'\n"
-                else:
-                    enriched_context = "\n(No labels found for these IDs in Wikidata)"
-            except Exception as e:
-                logger.warning(f"Validation Error: API lookup failed for labels: {e}")
-                enriched_context = "\n(Context lookup failed for specific IDs)"
-
-        results_input = json.dumps(data_to_validate, indent=2, default=str) if not isinstance(data_to_validate,
-                                                                                              str) else data_to_validate
-        final_validation_input = f"Results:\n{results_input}\n{enriched_context}"
-
-        validation_output = await validate_results.ainvoke({
-            "question": original_question,
-            "results": final_validation_input
-        })
-
-        # Process Validation Response
-        if isinstance(validation_output, bool):
-            is_valid = validation_output
-            feedback_text = str(validation_output)
-        else:
-            val_str = str(validation_output).lower()
-            is_valid = getattr(validation_output, 'is_valid', ("true" in val_str or "yes" in val_str))
-            feedback_text = "Valid" if is_valid else str(validation_output)
-
-        if is_valid:
-            logger.success("Results validated successfully.")
-            return {
-                "messages": [HumanMessage(
-                    content="The SPARQL results have been validated and appear correct. Please formulate your final answer.")]
-            }
-        else:
-            logger.warning("Validation rejected the results. Sending feedback back to LLM.")
-            content = (
-                f"The previous query returned results, but the automated validator determined "
-                f"they do not correctly answer the question: '{original_question}'.\n"
-                f"Validator Feedback: {feedback_text}\n"
-                f"Please analyze the previous query and results, and generate a CORRECTED SPARQL query."
+            start = time.monotonic()
+            output = await get_sparql_query(
+                question=request,
+                examples=state.examples,
+                candidates=state.candidates,
+                llm=self.llm,
+                use_retrieval=cfg.uses_retrieval,
+                previous_attempts=previous,
+                max_rows=cfg.max_result_rows,
             )
-            return {"messages": [HumanMessage(content=content)]}
+            record = {"index": attempt_index, "request": request, **output,
+                      "elapsed_s": round(time.monotonic() - start, 2)}
+            attempt_index += 1
+            new_records.append(record)
+            replies.append(ToolMessage(content=self._tool_reply(record, state, new_records),
+                                       tool_call_id=tool_call["id"]))
+            logger.info(f"Attempt {record['index'] + 1}: "
+                        f"{'error' if record['error'] else 'empty' if is_empty(record['result']) else 'answer'}")
 
-    def should_continue(self, state: AgentState) -> str:
-        """Determines the next edge path in the graph."""
-        messages = state.messages
-        last_message = messages[-1]
+        return {"messages": replies, "attempts": attempt_index, "attempt_records": new_records}
 
-        # Break infinite loops
-        if state.attempts >= 1:
-            logger.warning("Max attempts reached. Forcing END.")
-            return END
+    async def validation_node(self, state: AgentState) -> Dict[str, Any]:
+        """LLM-as-judge check of the latest non-empty result."""
+        record = state.attempt_records[-1]
+        result = record["result"]
 
-        # If LLM finishes thinking
-        if isinstance(last_message, AIMessage):
-            if last_message.tool_calls:
-                return "continue"
-            return END
+        shown = summarize_for_llm(result, max_rows=VALIDATOR_MAX_ROWS)
+        context = ""
+        ids = sorted(extract_all_qids(_first_rows(result, VALIDATOR_MAX_ROWS)))
+        if ids:
+            try:
+                labels = await get_labels(ids, state.language)
+                if labels:
+                    context = "\n\n**Entity Definitions (Context for Validator):**\n" + "\n".join(
+                        f"- {qid}: '{label}'" for qid, label in labels.items())
+            except Exception as e:
+                logger.warning(f"Label lookup for validator failed: {e}")
 
-        # If Tool finishes executing
-        if isinstance(last_message, ToolMessage):
-            if len(messages) >= 2 and isinstance(messages[-2], AIMessage):
-                last_ai_message = messages[-2]
+        verdict = await validate_results(
+            question=state.original_question,
+            results=f"Results:\n{shown}{context}",
+            llm=self.llm,
+        )
+        validation = {"attempt_index": record["index"], "is_valid": verdict.is_valid, "feedback": verdict.reasoning}
+        update: Dict[str, Any] = {"validations": [validation]}
 
-                # Check if the tool executed was `generate_sparql`
-                executed_tool_name = next(
-                    (tc["name"] for tc in last_ai_message.tool_calls if tc["id"] == last_message.tool_call_id),
-                    None
-                )
+        if verdict.is_valid:
+            logger.success("Validator accepted the result")
+        else:
+            logger.warning(f"Validator rejected the result: {verdict.reasoning}")
+            update["messages"] = [HumanMessage(content=validation_rejected_message.format(
+                question=state.original_question, feedback=verdict.reasoning))]
+        return update
 
-                if executed_tool_name == generate_sparql.name:
-                    content = last_message.content
-                    if "Tool call failed" in content or "returned no results" in content:
-                        return "continue"  # Go back to LLM to try again
-                    return "validate"  # We got results, go validate them
-
-            return "continue"
-
-        return "continue"
+    # ---------------------------------------------------------------- routing
 
     def route_start(self, state: AgentState) -> str:
-        """Determines where the graph should start based on the mode."""
-        if state.mode == "zero_shot":
-            logger.info("Zero-shot mode detected. Bypassing retrieval node.")
-            return "llm"
+        return RETRIEVER if self.config.uses_retrieval else LLM
 
-        return "retriever"
+    def route_after_llm(self, state: AgentState) -> str:
+        last = state.messages[-1]
+        if isinstance(last, AIMessage) and last.tool_calls:
+            return TOOLS
+        return END
+
+    def route_after_tools(self, state: AgentState) -> str:
+        record = state.attempt_records[-1] if state.attempt_records else None
+        already_judged = record is not None and any(
+            v["attempt_index"] == record["index"] for v in state.validations)
+
+        if record and record.get("error") is None and not is_empty(record.get("result")) and not already_judged:
+            return VALIDATOR if self.config.use_validator else END
+        if state.attempts >= self.config.max_attempts:
+            logger.warning("Max attempts reached")
+            return END
+        return LLM
+
+    def route_after_validator(self, state: AgentState) -> str:
+        if state.validations and state.validations[-1]["is_valid"]:
+            return END
+        if state.attempts >= self.config.max_attempts:
+            logger.warning("Max attempts reached after validator rejection")
+            return END
+        return LLM
+
+    # ---------------------------------------------------------------- helpers
+
+    def _tool_reply(self, record: dict, state: AgentState, new_records: list[dict]) -> str:
+        if record["error"] is None and not is_empty(record["result"]):
+            return f"Query:\n{record['sparql']}\n\nResults:\n{summarize_for_llm(record['result'])}"
+        problem = record["error"] or "The query executed but returned no results."
+        all_queries = [r.get("sparql") or "(none)" for r in state.attempt_records + new_records]
+        return failure_message.format(
+            user_task=state.original_question,
+            failed_query=record.get("sparql") or "(none)",
+            problem=problem,
+            previous_queries="\n\n".join(all_queries),
+        )
 
     def compile(self) -> CompiledStateGraph:
-        """Compiles and returns the executable LangGraph."""
-        logger.info("Compiling the Sparql Agent Graph...")
-
         workflow = StateGraph(AgentState)
+        workflow.add_node(RETRIEVER, self.retrieval_node)
+        workflow.add_node(LLM, self.llm_node)
+        workflow.add_node(TOOLS, self.tool_node)
+        workflow.add_node(VALIDATOR, self.validation_node)
 
-        # 1. Add Nodes
-        workflow.add_node("retriever", self.retrieval_node)
-        workflow.add_node("llm", self.llm_node)
-        workflow.add_node("tool_executor", self.tool_node)
-        workflow.add_node("validator", self.validation_node)
-
-        # 2. Define Conditional Entry Point (START)
-        # REMOVE: workflow.set_entry_point("retriever")
-        workflow.add_conditional_edges(
-            START,
-            self.route_start,
-            {
-                "llm": "llm",
-                "retriever": "retriever"
-            }
-        )
-
-        # 3. Define Standard Edges
-        workflow.add_edge("retriever", "llm")
-
-        # 4. Define Conditional Edges
-        workflow.add_conditional_edges(
-            "llm",
-            self.should_continue,
-            {
-                "continue": "tool_executor",
-                END: END,
-            },
-        )
-
-        workflow.add_conditional_edges(
-            "tool_executor",
-            self.should_continue,
-            {
-                "validate": "validator",
-                # If zero_shot fails, loop back to LLM. Otherwise loop to retriever.
-                "continue": "llm" if "zero_shot" else "retriever",
-                END: END
-            }
-        )
-
-        workflow.add_conditional_edges(
-            "validator",
-            self.should_continue,
-            {
-                # If zero_shot fails validation, loop back to LLM. Otherwise loop to retriever.
-                "continue": "llm" if "zero_shot" else "retriever",
-                END: END,
-            },
-        )
-
+        workflow.add_conditional_edges(START, self.route_start, {RETRIEVER: RETRIEVER, LLM: LLM})
+        workflow.add_edge(RETRIEVER, LLM)
+        workflow.add_conditional_edges(LLM, self.route_after_llm, {TOOLS: TOOLS, END: END})
+        workflow.add_conditional_edges(TOOLS, self.route_after_tools, {VALIDATOR: VALIDATOR, LLM: LLM, END: END})
+        workflow.add_conditional_edges(VALIDATOR, self.route_after_validator, {LLM: LLM, END: END})
         return workflow.compile()
+
+
+def _first_rows(result: dict | None, n: int) -> dict | None:
+    if not result or "boolean" in result:
+        return result
+    return {"head": result.get("head", {}), "results": {"bindings": result["results"]["bindings"][:n]}}

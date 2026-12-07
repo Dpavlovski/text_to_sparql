@@ -1,102 +1,67 @@
-from src.databases.qdrant.qdrant import QdrantDatabase
-
-
-async def fetch_similar_qa_pairs(question: str, lang: str, qdrant_db: QdrantDatabase):
-    """Fetches similar question-answer pairs using language-specific collection."""
-    config = BenchmarkConfig(lang)
-    collection_name = config.get_collection_name("few_shot")
-    vector = embed_value(question)
-
-    if not await qdrant_db.collection_exists(collection_name):
-        return ""
-
-    examples = await qdrant_db.search_embeddings(
-        vector=vector,
-        score_threshold=0.2,
-        top_k=5,
-        collection_name=collection_name
-    )
-    return format_qa_sparql_examples(examples)
-
-
 import asyncio
-from typing import List, Any, Dict
+from typing import Any, Dict, List
 
-from src.config.config import BenchmarkConfig
-from src.databases.qdrant.embed_labels import embed_value
+from loguru import logger
+
 from src.databases.qdrant.qdrant import QdrantDatabase
+from src.llm.embeddings import embed_query
 from src.utils.format_examples import format_qa_sparql_examples
 from src.utils.re_ranking import rerank_candidates
 from src.wikidata.api import search_wikidata
 
 
-async def fetch_similar_qa_pairs(question: str, lang: str, qdrant_db: QdrantDatabase):
-    """Fetches similar question-answer pairs using language-specific collection."""
-    config = BenchmarkConfig(lang)
-    collection_name = config.get_collection_name("few_shot")
-    vector = embed_value(question)
+class FewShotCollectionMissing(RuntimeError):
+    pass
 
-    if not await qdrant_db.collection_exists(collection_name):
-        return ""
+
+async def fetch_similar_qa_pairs(question: str, collection_name: str, qdrant_db: QdrantDatabase,
+                                 top_k: int = 5, score_threshold: float = 0.2) -> str:
+    """
+    Retrieves the most similar (question, SPARQL) pairs as few-shot examples.
+    Raises if the collection is missing, so a run can never silently lose its few-shot component.
+    """
+    if qdrant_db is None or not await qdrant_db.collection_exists(collection_name):
+        raise FewShotCollectionMissing(
+            f"Few-shot collection '{collection_name}' not found. Build it with "
+            f"`python -m src.databases.qdrant.insert_few_shot --lang <lang>`, or run with --no-few-shot.")
 
     examples = await qdrant_db.search_embeddings(
-        vector=vector,
-        score_threshold=0.2,
-        top_k=5,
-        collection_name=collection_name
+        vector=embed_query(question),
+        score_threshold=score_threshold,
+        top_k=top_k,
+        collection_name=collection_name,
     )
     return format_qa_sparql_examples(examples)
 
 
 async def get_candidates(
         keywords: List[Dict[str, Any]],
-        lang: str
-) -> Any:
+        lang: str,
+        threshold: float = 0.85,
+        per_mention: int = 5,
+) -> Dict[str, List[Dict[str, Any]]]:
     """
-    Fetches entities via Wikidata API (Keyword/ElasticSearch) ONLY.
-    Applies semantic reranking locally to disambiguate and resolve homonyms.
+    Links each NER mention to Wikidata items/properties: wbsearchentities, then local semantic
+    reranking against "mention + context" to resolve homonyms.
     """
-    if not keywords:
+    valid = [k for k in keywords or [] if isinstance(k, dict) and k.get('value')]
+    if not valid:
         return {}
 
-    valid_keywords = [k for k in keywords if isinstance(k, dict) and k.get('value')]
-    if not valid_keywords:
-        return {}
-
-    search_queries = []
-
-    # 1. Prepare search text (Value + Context from NER)
-    for k in valid_keywords:
-        search_text = f"{k.get('value', '')} {k.get('context', '')}".strip()
-        search_queries.append(search_text)
-
-    # 2. Parallel Fetch ONLY from Wikidata API (ElasticSearch)
-    wikidata_tasks = [
-        search_wikidata(keyword=k['value'], type=k.get('type', 'item'), lang=lang)
-        for k in valid_keywords
-    ]
-
-    wikidata_results_per_keyword = await asyncio.gather(*wikidata_tasks)
+    searches = await asyncio.gather(*[
+        search_wikidata(keyword=k['value'], type=k.get('type', 'item'), lang=lang) for k in valid
+    ])
 
     candidates_map: Dict[str, List[Dict[str, Any]]] = {}
-
-    # 3. Apply Local Semantic Re-ranking
-    for i, keyword in enumerate(valid_keywords):
-        w_res_raw = wikidata_results_per_keyword[i] if i < len(wikidata_results_per_keyword) else []
-
-        # This uses the local HuggingFace model in memory to do Cosine Similarity!
-        w_res_filtered = rerank_candidates(search_queries[i], w_res_raw, threshold=0.85)
-
-        # 4. Format the final cleaned list
-        final_list = []
-        for item in w_res_filtered:
-            final_list.append({
-                "id": item.get('id'),
-                "label": item.get('label', 'N/A'),
-                "description": item.get('description', '')
-            })
-
-        # Keep top 5 after reranking
-        candidates_map[keyword['value']] = final_list[:5]
-
+    for k, raw in zip(valid, searches):
+        query_text = f"{k.get('value', '')} {k.get('context', '')}".strip()
+        try:
+            ranked = rerank_candidates(query_text, raw, threshold=threshold)
+        except Exception:
+            logger.exception(f"Reranking failed for '{k['value']}'; keeping search order")
+            ranked = raw
+        candidates_map[k['value']] = [
+            {"id": c.get('id'), "label": c.get('label', 'N/A'), "description": c.get('description', '')}
+            for c in ranked[:per_mention]
+        ]
     return candidates_map

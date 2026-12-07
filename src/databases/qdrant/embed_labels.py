@@ -4,54 +4,12 @@ import uuid
 from pathlib import Path
 from typing import List, Tuple
 
-import torch
 from loguru import logger
 from qdrant_client import models
-from transformers import AutoTokenizer, AutoModel
 
 from src.config.settings import settings
 from src.databases.qdrant.qdrant import QdrantDatabase
-
-
-class EmbeddingModel:
-    """Singleton-style wrapper for the HuggingFace embedding model."""
-
-    def __init__(self):
-        model_name = "intfloat/multilingual-e5-small"
-        logger.debug(f"Loading embedding model: {model_name}...")
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModel.from_pretrained(model_name)
-        self.device = torch.device("cpu")
-        self.model.to(self.device)
-        self.model.eval()
-        logger.debug("Embedding model loaded successfully.")
-
-    def embed_batch(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
-        all_embeddings = []
-        with torch.no_grad():
-            for i in range(0, len(texts), batch_size):
-                batch = texts[i:i + batch_size]
-                inputs = self.tokenizer(
-                    batch,
-                    padding=True,
-                    truncation=True,
-                    max_length=512,
-                    return_tensors="pt"
-                ).to(self.device)
-
-                outputs = self.model(**inputs)
-                batch_embeddings = outputs.last_hidden_state[:, 0, :].cpu().numpy()
-                all_embeddings.extend([embedding.tolist() for embedding in batch_embeddings])
-
-        return all_embeddings
-
-
-embedder = EmbeddingModel()
-
-
-def embed_value(value: str) -> List[float]:
-    """Helper function to embed a single string."""
-    return embedder.embed_batch([value])[0]
+from src.llm.embeddings import get_embedder
 
 
 BATCH_SIZE = 128
@@ -66,7 +24,7 @@ class Processor:
         self.collection_name = collection_name
         self.vector_size = vector_size
         self.db = db
-        self.embedder = embedder  # Reuse the globally loaded model
+        self.embedder = get_embedder()
 
     async def init_collection(self):
         """Asynchronously ensures the collection exists before inserting."""
@@ -83,7 +41,7 @@ async def process_batch(processor: Processor, records: List[Tuple[str, str]], la
     texts = [item[0] for item in records]
     qids = [item[1] for item in records]
 
-    embeddings = processor.embedder.embed_batch(texts)
+    embeddings = processor.embedder.embed_batch(texts, kind="passage")
 
     points = [
         models.PointStruct(

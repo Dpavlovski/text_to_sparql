@@ -1,3 +1,5 @@
+from typing import Any
+
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 from langchain_openai import ChatOpenAI
@@ -8,55 +10,38 @@ from src.config.settings import settings
 
 class LLMProvider:
     """
-    A centralized factory for creating language model instances from different services.
+    Creates chat models with the same sampling settings for every provider, so model
+    comparisons are not confounded by provider defaults (Anthropic's default temperature
+    is 1.0, OpenAI's client default is 0.7).
     """
 
     @staticmethod
-    def get_model(model_identifier: str) -> BaseChatModel:
-        """
-        Returns a configured LangChain ChatModel based on the model identifier.
-        """
-        logger.info(f"Initializing LLM model: '{model_identifier}'")
+    def get_model(model_identifier: str, temperature: float | None = 0.0, max_tokens: int = 4096,
+                  seed: int | None = None) -> BaseChatModel:
+        logger.info(f"Initializing LLM '{model_identifier}' (temperature={temperature}, max_tokens={max_tokens})")
+        sampling: dict[str, Any] = {"max_tokens": max_tokens}
+        if temperature is not None:
+            sampling["temperature"] = temperature
 
-        # 1. OpenAI Models
-        if model_identifier.startswith("gpt-") or model_identifier.startswith("o1-"):
-            if not settings.openai_api_key:
-                logger.error("OPENAI_API_KEY not found in environment.")
-                raise ValueError("OPENAI_API_KEY is required for OpenAI models.")
+        if model_identifier.startswith(("gpt-", "o1-", "o3-", "o4-")):
+            _require(settings.openai_api_key, "OPENAI_API_KEY")
+            extra = {"seed": seed} if seed is not None else {}
+            return ChatOpenAI(api_key=settings.openai_api_key, model=model_identifier, **sampling, **extra)
 
-            return ChatOpenAI(
-                api_key=settings.openai_api_key,
-                model=model_identifier,
-                temperature=0.0,
-            )
+        if model_identifier.startswith("claude-"):
+            _require(settings.anthropic_api_key, "ANTHROPIC_API_KEY")
+            return ChatAnthropic(api_key=settings.anthropic_api_key, model_name=model_identifier,
+                                 timeout=None, stop=None, **sampling)
 
-        # 2. Anthropic Models (Claude)
-        elif model_identifier.startswith("claude-"):
-            if not settings.anthropic_api_key:
-                logger.error("ANTHROPIC_API_KEY not found in environment.")
-                raise ValueError("ANTHROPIC_API_KEY is required for Anthropic models.")
+        if "/" in model_identifier:  # OpenRouter: "provider/model"
+            _require(settings.openrouter_api_key, "OPENROUTER_API_KEY")
+            extra = {"seed": seed} if seed is not None else {}
+            return ChatOpenAI(api_key=settings.openrouter_api_key, base_url="https://openrouter.ai/api/v1",
+                              model=model_identifier, **sampling, **extra)
 
-            return ChatAnthropic(
-                api_key=settings.anthropic_api_key,
-                model_name=model_identifier,
-                timeout=None,
-                stop=None
-            )
+        raise ValueError(f"Unknown model identifier format: '{model_identifier}'.")
 
-        # 3. OpenRouter Models (Local, Llama, Nemotron, etc.)
-        elif "/" in model_identifier:
-            if not settings.openrouter_api_key:
-                logger.error("OPENROUTER_API_KEY not found in environment.")
-                raise ValueError("OPENROUTER_API_KEY is required for OpenRouter models.")
 
-            return ChatOpenAI(
-                api_key=settings.openrouter_api_key,
-                base_url="https://openrouter.ai/api/v1",
-                model=model_identifier,
-                max_tokens=8192,
-                temperature=0.0,
-            )
-
-        else:
-            logger.error(f"Unknown model identifier format: '{model_identifier}'")
-            raise ValueError(f"Unknown model identifier format: '{model_identifier}'.")
+def _require(value: str | None, name: str):
+    if not value:
+        raise ValueError(f"{name} is required for this model; set it in .env.")

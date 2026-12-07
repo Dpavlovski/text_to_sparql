@@ -1,6 +1,11 @@
-from typing import Literal
+from typing import Literal, get_args
 
 SupportedLanguage = Literal["en", "mk", "zh", "de", "ru"]
+SUPPORTED_LANGUAGES: tuple[str, ...] = get_args(SupportedLanguage)
+
+# Bump when the embedding procedure changes, so stale vectors are never mixed with new ones.
+# "e5mp" = multilingual-e5-small, mean pooling, "query: " prefix, L2-normalised.
+EMBEDDING_VERSION = "e5mp"
 
 
 class BenchmarkConfig:
@@ -9,8 +14,7 @@ class BenchmarkConfig:
     """
 
     _COLLECTION_TEMPLATES = {
-        "labels": "qald_10_labels",
-        "few_shot": "lcquad2_0_{lang}"
+        "few_shot": "lcquad2_0_{lang}_" + EMBEDDING_VERSION,
     }
 
     def __init__(self, language: SupportedLanguage = "en"):
@@ -19,9 +23,8 @@ class BenchmarkConfig:
 
     @staticmethod
     def validate_language(lang: str):
-        valid_langs = ["en", "mk", "zh", "de", "ru"]
-        if lang not in valid_langs:
-            raise ValueError(f"Language '{lang}' is not supported. Supported: {valid_langs}")
+        if lang not in SUPPORTED_LANGUAGES:
+            raise ValueError(f"Language '{lang}' is not supported. Supported: {list(SUPPORTED_LANGUAGES)}")
 
     def get_collection_name(self, resource_type: str) -> str:
         """Dynamically generates collection names based on language."""
